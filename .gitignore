@@ -1,0 +1,12 @@
+# Python / PyInstaller
+__pycache__/
+*.py[cod]
+build/
+dist/
+
+# Lokálna osobná konfigurácia a zástupca
+config.json
+*.lnk
+
+# Výsledný inštalátor patrí do GitHub Releases, nie do Gitu
+text_kurzor_Setup.exe
