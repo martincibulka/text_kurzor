@@ -1,14 +1,18 @@
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import math
 import os
 import struct
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import zlib
 import tkinter as tk
-from tkinter import ttk, colorchooser, filedialog, font as tkfont
+from tkinter import ttk, colorchooser, filedialog, messagebox, font as tkfont
 
 # ============================================================================
 # Win32 API konštanty, AppUserModelID (pre vlastnú ikonu v Taskbare) a DPI
@@ -112,6 +116,9 @@ def hsv_to_hex(h, s, v):
 # Konfigurácia a generovanie vlastnej ikonky (kurzor + písmenká v pozadí)
 # ============================================================================
 APP_NAME = "text_kurzor"
+APP_VERSION = "1.1.0"
+GITHUB_REPO = "martincibulka/text_kurzor"
+GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 if getattr(sys, "frozen", False):
     RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
     DATA_DIR = os.path.join(
@@ -1018,6 +1025,76 @@ def save_config(cfg):
 
 
 # ============================================================================
+# Automatická kontrola a inštalácia aktualizácií cez GitHub Releases
+# ============================================================================
+def parse_version_tuple(version_str):
+    """Prevedie reťazec verzie (napr. 'v1.2.0') na porovnateľný tuple celých čísel."""
+    cleaned = str(version_str or "").strip().lstrip("vV")
+    parts = []
+    for seg in cleaned.split("."):
+        digits = ""
+        for ch in seg:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            parts.append(int(digits))
+        else:
+            break
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def fetch_latest_release(timeout=8):
+    """Načíta informácie o najnovšom vydaní z GitHub Releases API."""
+    req = urllib.request.Request(
+        GITHUB_LATEST_API,
+        headers={
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    tag = data.get("tag_name", "")
+    assets = data.get("assets") or []
+    chosen = None
+    for a in assets:
+        name = a.get("name", "")
+        if name.lower() == "text_kurzor_setup.exe":
+            chosen = a
+            break
+        if name.lower().endswith(".exe") and chosen is None:
+            chosen = a
+
+    if not chosen:
+        return None
+
+    dl_url = chosen.get("browser_download_url", "")
+    if not (
+        dl_url.startswith("https://github.com/")
+        or dl_url.startswith("https://objects.githubusercontent.com/")
+        or dl_url.startswith("https://release-assets.githubusercontent.com/")
+    ):
+        raise ValueError("Neplatná URL adresa aktualizácie.")
+
+    digest = chosen.get("digest") or ""
+    expected_sha256 = digest[7:].lower() if digest.lower().startswith("sha256:") else ""
+
+    return {
+        "tag": tag,
+        "version": tag.lstrip("vV"),
+        "url": dl_url,
+        "size": int(chosen.get("size") or 0),
+        "sha256": expected_sha256,
+        "notes": (data.get("body") or "").strip(),
+    }
+
+
+# ============================================================================
 # Natívna Windows System Tray ikonka cez ctypes (bez externých knižníc)
 # ============================================================================
 import threading
@@ -1158,6 +1235,7 @@ class SystemTrayIcon:
         user32.AppendMenuW(menu, MF_STRING, 1001, "⚙️ Otvoriť nastavenia")
         toggle_lbl = "⏸ Pozastaviť efekt" if self.app.cfg.get("enabled", True) else "▶ Spustiť efekt"
         user32.AppendMenuW(menu, MF_STRING, 1002, toggle_lbl)
+        user32.AppendMenuW(menu, MF_STRING, 1004, "🔄 Skontrolovať aktualizácie")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, 1003, "✖ Ukončiť program")
 
@@ -1179,6 +1257,8 @@ class SystemTrayIcon:
             self.app.root.after(0, self.app.show_settings_window)
         elif cmd == 1002:
             self.app.root.after(0, self.app.toggle_enabled)
+        elif cmd == 1004:
+            self.app.root.after(0, lambda: self.app.check_for_updates(manual=True))
         elif cmd == 1003:
             self.app.root.after(0, self.app.quit_app)
 
@@ -1282,6 +1362,10 @@ class CursorTextApp:
         # Klávesové skratky: Ctrl+Alt+K (nastavenia) a Win+Shift+M (zapnúť/vypnúť efekt)
         self.hotkey_was_down = False
         self.toggle_hotkey_was_down = False
+        self.update_in_progress = False
+
+        # Tichá kontrola aktualizácií krátko po štarte
+        self.root.after(4000, lambda: self.check_for_updates(manual=False))
 
         # Spustenie hlavnej 60 FPS animačnej slučky
         self.animate()
@@ -1845,7 +1929,7 @@ class CursorTextApp:
                 pass
 
         title_col = tk.Frame(header_row, bg=bg_dark)
-        title_col.pack(side=tk.LEFT, fill=tk.X)
+        title_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
             title_col,
             text="Animovaný Kurzor – Text a Obrázky",
@@ -1860,6 +1944,30 @@ class CursorTextApp:
             bg=bg_dark,
             fg=fg_muted,
         ).pack(anchor="w")
+
+        update_col = tk.Frame(header_row, bg=bg_dark)
+        update_col.pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Label(
+            update_col,
+            text=f"Verzia v{APP_VERSION}",
+            font=("Segoe UI", 8, "bold"),
+            bg=bg_dark,
+            fg=fg_muted,
+        ).pack(anchor="e")
+        self.update_btn = tk.Button(
+            update_col,
+            text="🔄 Aktualizovať",
+            command=lambda: self.check_for_updates(manual=True),
+            bg="#1F3A4D",
+            fg=accent,
+            activebackground="#2E3250",
+            activeforeground=accent,
+            font=("Segoe UI", 8, "bold"),
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+        )
+        self.update_btn.pack(anchor="e", pady=(2, 0))
 
         # 1. Sekcia: Text alebo Reťazec obrázkov
         sec_text = tk.LabelFrame(
@@ -2384,7 +2492,211 @@ class CursorTextApp:
         if hasattr(self, "tray") and self.tray:
             self.tray.remove()
         save_config(self.cfg)
+        global _app_mutex
+        if "_app_mutex" in globals() and _app_mutex:
+            try:
+                kernel32.CloseHandle(_app_mutex)
+            except Exception:
+                pass
+            _app_mutex = None
         self.root.destroy()
+
+    # ========================================================================
+    # Kontrola a inštalácia aktualizácií z GitHub Releases
+    # ========================================================================
+    def _set_update_btn_state(self, checking):
+        if hasattr(self, "update_btn") and self.update_btn.winfo_exists():
+            if checking:
+                self.update_btn.configure(text="⏳ Kontrolujem...", state=tk.DISABLED)
+            else:
+                self.update_btn.configure(text="🔄 Aktualizovať", state=tk.NORMAL)
+
+    def check_for_updates(self, manual=False):
+        if self.update_in_progress:
+            return
+        self.update_in_progress = True
+        if manual:
+            self._set_update_btn_state(True)
+
+        def worker():
+            try:
+                rel = fetch_latest_release(timeout=8)
+                self.root.after(0, lambda: self._on_update_checked(rel, manual, None))
+            except Exception as exc:
+                self.root.after(0, lambda e=exc: self._on_update_checked(None, manual, str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, rel, manual, err_msg):
+        self._set_update_btn_state(False)
+        if err_msg:
+            self.update_in_progress = False
+            if manual:
+                messagebox.showwarning(
+                    f"{APP_NAME} – Aktualizácia",
+                    f"Nepodarilo sa skontrolovať aktualizácie.\nSkontroluj pripojenie k internetu.\n\nDetail: {err_msg}",
+                    parent=self.win if self.win.winfo_viewable() else None,
+                )
+            return
+
+        if not rel or not rel.get("version"):
+            self.update_in_progress = False
+            if manual:
+                messagebox.showinfo(
+                    f"{APP_NAME} – Aktualizácia",
+                    f"Používaš aktuálnu verziu v{APP_VERSION}.",
+                    parent=self.win if self.win.winfo_viewable() else None,
+                )
+            return
+
+        if parse_version_tuple(rel["version"]) <= parse_version_tuple(APP_VERSION):
+            self.update_in_progress = False
+            if manual:
+                messagebox.showinfo(
+                    f"{APP_NAME} – Aktualizácia",
+                    f"Používaš najnovšiu verziu (v{APP_VERSION}).",
+                    parent=self.win if self.win.winfo_viewable() else None,
+                )
+            return
+
+        notes = rel.get("notes", "")
+        if len(notes) > 300:
+            notes = notes[:297] + "..."
+        notes_block = f"\n\nNovinky:\n{notes}" if notes else ""
+        ask = messagebox.askyesno(
+            f"{APP_NAME} – Nová verzia v{rel['version']}",
+            f"Je dostupná nová verzia v{rel['version']} (aktuálna: v{APP_VERSION}).{notes_block}\n\n"
+            "Chceš aktualizáciu stiahnuť a nainštalovať teraz?",
+            parent=self.win if self.win.winfo_viewable() else None,
+        )
+        if not ask:
+            self.update_in_progress = False
+            return
+
+        self._download_and_install_update(rel)
+
+    def _download_and_install_update(self, rel):
+        prog_win = tk.Toplevel(self.root)
+        prog_win.title(f"{APP_NAME} – Sťahovanie aktualizácie")
+        prog_win.geometry("380x130")
+        prog_win.resizable(False, False)
+        prog_win.configure(bg="#181824")
+        if os.path.exists(ICON_PATH):
+            try:
+                prog_win.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+
+        lbl = tk.Label(
+            prog_win,
+            text=f"Sťahujem verziu v{rel['version']}...",
+            font=("Segoe UI", 10, "bold"),
+            bg="#181824",
+            fg="#F2F4F8",
+        )
+        lbl.pack(pady=(18, 10), padx=16)
+
+        bar = ttk.Progressbar(prog_win, mode="determinate", length=330, maximum=100)
+        bar.pack(pady=(0, 8), padx=16)
+
+        pct_lbl = tk.Label(
+            prog_win,
+            text="0 %",
+            font=("Segoe UI", 9),
+            bg="#181824",
+            fg="#00E5FF",
+        )
+        pct_lbl.pack()
+
+        safe_ver = "".join(c for c in rel["version"] if c.isalnum() or c in "._-") or "latest"
+        temp_dir = os.environ.get("TEMP") or os.path.expanduser("~")
+        target_exe = os.path.join(temp_dir, f"text_kurzor_Setup_{safe_ver}.exe")
+
+        def update_ui(pct, text_status=None):
+            if not prog_win.winfo_exists():
+                return
+            bar["value"] = pct
+            pct_lbl.configure(text=f"{pct:.0f} %")
+            if text_status:
+                lbl.configure(text=text_status)
+
+        def download_worker():
+            try:
+                req = urllib.request.Request(
+                    rel["url"],
+                    headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+                )
+                hasher = hashlib.sha256()
+                total_size = rel.get("size") or 0
+                downloaded = 0
+
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    if not total_size:
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            total_size = int(cl)
+                    with open(target_exe, "wb") as out_f:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            if total_size > 0:
+                                pct = min(100.0, downloaded * 100.0 / total_size)
+                                self.root.after(0, lambda p=pct: update_ui(p))
+
+                if rel.get("size") and downloaded != rel["size"]:
+                    raise ValueError(f"Neúplné stiahnutie ({downloaded} / {rel['size']} B).")
+
+                expected_sha = rel.get("sha256")
+                if expected_sha and hasher.hexdigest().lower() != expected_sha.lower():
+                    raise ValueError("Kontrolný súčet SHA-256 stiahnutého inštalátora nesedí.")
+
+                self.root.after(0, lambda: self._launch_installer_and_exit(prog_win, target_exe))
+            except Exception as exc:
+                try:
+                    if os.path.exists(target_exe):
+                        os.remove(target_exe)
+                except Exception:
+                    pass
+                self.root.after(0, lambda e=exc: self._on_download_failed(prog_win, str(e)))
+
+        threading.Thread(target=download_worker, daemon=True).start()
+
+    def _on_download_failed(self, prog_win, err_msg):
+        if prog_win.winfo_exists():
+            prog_win.destroy()
+        self.update_in_progress = False
+        messagebox.showerror(
+            f"{APP_NAME} – Chyba aktualizácie",
+            f"Aktualizáciu sa nepodarilo stiahnuť alebo overiť:\n{err_msg}",
+            parent=self.win if self.win.winfo_viewable() else None,
+        )
+
+    def _launch_installer_and_exit(self, prog_win, installer_path):
+        try:
+            if prog_win.winfo_exists():
+                prog_win.destroy()
+            creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            subprocess.Popen(
+                [
+                    installer_path,
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                ],
+                creationflags=creation_flags,
+            )
+            self.quit_app()
+        except Exception as exc:
+            self.update_in_progress = False
+            messagebox.showerror(
+                f"{APP_NAME} – Chyba aktualizácie",
+                f"Nepodarilo sa spustiť inštalátor:\n{exc}",
+            )
 
     def run(self):
         self.root.mainloop()
