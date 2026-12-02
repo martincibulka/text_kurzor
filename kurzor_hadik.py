@@ -116,7 +116,7 @@ def hsv_to_hex(h, s, v):
 # Konfigurácia a generovanie vlastnej ikonky (kurzor + písmenká v pozadí)
 # ============================================================================
 APP_NAME = "text_kurzor"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 GITHUB_REPO = "martincibulka/text_kurzor"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 if getattr(sys, "frozen", False):
@@ -1101,11 +1101,18 @@ import threading
 
 WM_DESTROY = 0x0002
 WM_COMMAND = 0x0111
+WM_HOTKEY = 0x0312
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+HOTKEY_SETTINGS_ID = 1
+HOTKEY_TOGGLE_ID = 2
 
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
@@ -1129,6 +1136,10 @@ WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPAR
 
 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.DefWindowProcW.restype = LRESULT
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -1173,6 +1184,8 @@ class SystemTrayIcon:
         self.app = app
         self.hwnd = None
         self.nid = None
+        self.registered_settings_hk = False
+        self.registered_toggle_hk = False
         self._wndproc_ref = WNDPROC(self._wnd_proc)
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -1225,6 +1238,15 @@ class SystemTrayIcon:
 
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid))
 
+        # Globálne klávesové skratky registrované cez Win32 RegisterHotKey
+        # (fungujú spoľahlivo vždy, aj keď je okno skryté alebo je aktívna iná aplikácia)
+        self.registered_settings_hk = bool(
+            user32.RegisterHotKey(self.hwnd, HOTKEY_SETTINGS_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4B)
+        )
+        self.registered_toggle_hk = bool(
+            user32.RegisterHotKey(self.hwnd, HOTKEY_TOGGLE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4D)
+        )
+
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
@@ -1263,7 +1285,13 @@ class SystemTrayIcon:
             self.app.root.after(0, self.app.quit_app)
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
-        if msg == WM_TRAYICON:
+        if msg == WM_HOTKEY:
+            if wparam == HOTKEY_SETTINGS_ID:
+                self.app.root.after(0, self.app.show_settings_window)
+            elif wparam == HOTKEY_TOGGLE_ID:
+                self.app.root.after(0, self.app.toggle_enabled)
+            return 0
+        elif msg == WM_TRAYICON:
             if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
                 self.app.root.after(0, self.app.show_settings_window)
             elif lparam == WM_RBUTTONUP:
@@ -1276,6 +1304,14 @@ class SystemTrayIcon:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def remove(self):
+        if self.hwnd:
+            for hk_id in (HOTKEY_SETTINGS_ID, HOTKEY_TOGGLE_ID):
+                try:
+                    user32.UnregisterHotKey(self.hwnd, hk_id)
+                except Exception:
+                    pass
+            self.registered_settings_hk = False
+            self.registered_toggle_hk = False
         if self.nid:
             try:
                 shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
@@ -1359,7 +1395,7 @@ class CursorTextApp:
             self.hide_settings_window()
         self.tray = SystemTrayIcon(self)
 
-        # Klávesové skratky: Ctrl+Alt+K (nastavenia) a Win+Shift+M (zapnúť/vypnúť efekt)
+        # Klávesové skratky: Ctrl+Alt+K (nastavenia) a Ctrl+Alt+M (zapnúť/vypnúť efekt)
         self.hotkey_was_down = False
         self.toggle_hotkey_was_down = False
         self.update_in_progress = False
@@ -1563,29 +1599,28 @@ class CursorTextApp:
 
         now = time.perf_counter()
 
-        # Kontrola globálnej skratky Ctrl + Alt + K na zobrazenie okna nastavení
+        # Záložná kontrola skratiek cez GetAsyncKeyState len ak RegisterHotKey zlyhal
+        tray = getattr(self, "tray", None)
         ctrl_down = (user32.GetAsyncKeyState(0x11) & 0x8000) != 0
         alt_down = (user32.GetAsyncKeyState(0x12) & 0x8000) != 0
-        k_down = (user32.GetAsyncKeyState(0x4B) & 0x8000) != 0
-        if ctrl_down and alt_down and k_down:
-            if not self.hotkey_was_down:
-                self.hotkey_was_down = True
-                self.show_settings_window()
-        else:
-            self.hotkey_was_down = False
 
-        # Kontrola globálnej skratky Win + Shift + M na zapnutie/vypnutie efektu
-        win_down = ((user32.GetAsyncKeyState(0x5B) & 0x8000) != 0) or (
-            (user32.GetAsyncKeyState(0x5C) & 0x8000) != 0
-        )
-        shift_down = (user32.GetAsyncKeyState(0x10) & 0x8000) != 0
-        m_down = (user32.GetAsyncKeyState(0x4D) & 0x8000) != 0
-        if win_down and shift_down and m_down:
-            if not self.toggle_hotkey_was_down:
-                self.toggle_hotkey_was_down = True
-                self.toggle_enabled()
-        else:
-            self.toggle_hotkey_was_down = False
+        if not (tray and tray.registered_settings_hk):
+            k_down = (user32.GetAsyncKeyState(0x4B) & 0x8000) != 0
+            if ctrl_down and alt_down and k_down:
+                if not self.hotkey_was_down:
+                    self.hotkey_was_down = True
+                    self.show_settings_window()
+            else:
+                self.hotkey_was_down = False
+
+        if not (tray and tray.registered_toggle_hk):
+            m_down = (user32.GetAsyncKeyState(0x4D) & 0x8000) != 0
+            if ctrl_down and alt_down and m_down:
+                if not self.toggle_hotkey_was_down:
+                    self.toggle_hotkey_was_down = True
+                    self.toggle_enabled()
+            else:
+                self.toggle_hotkey_was_down = False
 
         # Pravidelné udržanie Topmost vrstvy
         self.topmost_timer += 1
@@ -1939,7 +1974,7 @@ class CursorTextApp:
         ).pack(anchor="w")
         tk.Label(
             title_col,
-            text="Zapnúť/Vypnúť: Win+Shift+M  |  Nastavenia: Ctrl+Alt+K",
+            text="Zapnúť/Vypnúť: Ctrl+Alt+M  |  Nastavenia: Ctrl+Alt+K",
             font=("Segoe UI", 9, "bold"),
             bg=bg_dark,
             fg=fg_muted,
@@ -2331,7 +2366,7 @@ class CursorTextApp:
 
         self.toggle_btn = tk.Button(
             btn_frame,
-            text="⏸ Pozastaviť (Win+Shift+M)" if self.cfg.get("enabled", True) else "▶ Spustiť (Win+Shift+M)",
+            text="⏸ Pozastaviť (Ctrl+Alt+M)" if self.cfg.get("enabled", True) else "▶ Spustiť (Ctrl+Alt+M)",
             command=self.toggle_enabled,
             bg="#2E7D32" if self.cfg.get("enabled", True) else "#C62828",
             fg="#FFFFFF",
@@ -2473,10 +2508,10 @@ class CursorTextApp:
         self.cfg["enabled"] = not self.cfg.get("enabled", True)
         save_config(self.cfg)
         if self.cfg["enabled"]:
-            self.toggle_btn.configure(text="⏸ Pozastaviť (Win+Shift+M)", bg="#2E7D32")
+            self.toggle_btn.configure(text="⏸ Pozastaviť (Ctrl+Alt+M)", bg="#2E7D32")
             self.rebuild_nodes()
         else:
-            self.toggle_btn.configure(text="▶ Spustiť (Win+Shift+M)", bg="#C62828")
+            self.toggle_btn.configure(text="▶ Spustiť (Ctrl+Alt+M)", bg="#C62828")
 
     def hide_settings_window(self):
         """Skryje ovládacie okno do System Tray (kurzor beží ďalej, okno sa dá vyvolať cez System Tray alebo Ctrl+Alt+K)."""

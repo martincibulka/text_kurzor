@@ -1,7 +1,7 @@
 ﻿; Inno Setup skript pre aplikáciu text_kurzor
 
 #define MyAppName "text_kurzor"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppExeName "text_kurzor.exe"
 
 [Setup]

@@ -7,7 +7,7 @@ Windows aplikácia, ktorá zobrazuje animovaný text, farebné emoji/obrázky al
 - **Vstavané animované obrázky:** srdiečka, smajlíky, motýle, hviezdičky, kvietky, plamienky, labky a vianočné symboly (`🎄 ❄ 🎁 ⛄ 🎅 🔔`).
 - **Vlastné obrázky:** podpora lokálnych `.png` a `.gif` súborov cez `[IMG:cesta]`.
 - **Vzhľad:** výber písma, farby, dúhový efekt, tieň písma, vlnenie a skrytie pri nečinnosti.
-- **System Tray a skratky:** beží na pozadí pri hodinách; `Ctrl+Alt+K` otvorí nastavenia, `Win+Shift+M` zapne/pozastaví efekt.
+- **System Tray a skratky:** beží na pozadí pri hodinách; `Ctrl+Alt+K` otvorí nastavenia, `Ctrl+Alt+M` zapne/pozastaví efekt.
 
 ## Inštalácia
 Stiahnite si najnovší `text_kurzor_Setup.exe` zo sekcie **Releases** a spustite inštalátor.
